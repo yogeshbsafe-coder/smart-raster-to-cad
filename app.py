@@ -1,5 +1,4 @@
 import io
-
 import cv2
 import ezdxf
 import fitz
@@ -7,100 +6,139 @@ import numpy as np
 import streamlit as st
 from PIL import Image
 
-st.set_page_config(
-    page_title="Smart Raster to CAD",
-    page_icon="📐",
-    layout="wide",
+st.set_page_config(page_title="Color Raster to CAD", page_icon="📐", layout="wide")
+st.title("📐 Color-Based Raster to CAD Converter")
+st.write(
+    "Select the colors of the lines in your drawing. The converter will trace "
+    "only those colors and create separate colored CAD layers."
 )
 
-st.title("📐 Smart Raster to CAD Converter")
-st.write("Upload a PDF, JPG, or PNG drawing and convert detected straight lines into an AutoCAD-compatible DXF file.")
-
-uploaded_file = st.file_uploader(
-    "Upload your drawing",
-    type=["pdf", "jpg", "jpeg", "png"],
-)
+PRESETS = {
+    "Blue": {"h": (90, 135), "s": (55, 255), "v": (35, 255), "rgb": (0, 0, 255), "aci": 5},
+    "Yellow": {"h": (15, 40), "s": (65, 255), "v": (80, 255), "rgb": (255, 255, 0), "aci": 2},
+    "Red": {"h": (0, 10), "h2": (170, 179), "s": (65, 255), "v": (50, 255), "rgb": (255, 0, 0), "aci": 1},
+    "Green": {"h": (40, 85), "s": (45, 255), "v": (35, 255), "rgb": (0, 255, 0), "aci": 3},
+    "Cyan": {"h": (80, 100), "s": (45, 255), "v": (40, 255), "rgb": (0, 255, 255), "aci": 4},
+    "Magenta": {"h": (135, 170), "s": (45, 255), "v": (35, 255), "rgb": (255, 0, 255), "aci": 6},
+}
 
 def load_image(file_bytes: bytes, filename: str, page_number: int = 0, dpi: int = 200):
-    """Load one image or one selected PDF page as an OpenCV BGR image."""
     if filename.lower().endswith(".pdf"):
         pdf = fitz.open(stream=file_bytes, filetype="pdf")
-        if page_number < 0 or page_number >= len(pdf):
+        if not 0 <= page_number < len(pdf):
             raise ValueError("Selected PDF page does not exist.")
         page = pdf.load_page(page_number)
-        pix = page.get_pixmap(
-            dpi=dpi,
-            colorspace=fitz.csRGB,
-            alpha=False,
-        )
-        rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-            pix.height, pix.width, 3
-        )
+        pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False)
+        rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
         return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
-    pil_image = Image.open(io.BytesIO(file_bytes)).convert("RGB")
-    rgb = np.array(pil_image)
+    rgb = np.array(Image.open(io.BytesIO(file_bytes)).convert("RGB"))
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
+def make_color_mask(hsv, color_name, tolerance, custom_rgb=None):
+    if color_name == "Custom":
+        rgb = custom_rgb
+        one = np.uint8([[rgb]])
+        h, s, v = cv2.cvtColor(one, cv2.COLOR_RGB2HSV)[0, 0]
+        h = int(h)
+        s = int(s)
+        v = int(v)
+        h_tol = max(4, tolerance // 2)
+        low_h = max(0, h - h_tol)
+        high_h = min(179, h + h_tol)
+        lower = np.array([low_h, max(25, s - tolerance * 3), max(20, v - tolerance * 3)])
+        upper = np.array([high_h, 255, 255])
+        return cv2.inRange(hsv, lower, upper)
 
-def detect_lines(image, threshold: int, min_length: int, max_gap: int):
-    """Detect straight line segments using the probabilistic Hough transform."""
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    gray = cv2.equalizeHist(gray)
-    edges = cv2.Canny(gray, 50, 150)
+    preset = PRESETS[color_name]
+    h_tol = max(0, tolerance // 3)
+    s_floor = max(0, preset["s"][0] - tolerance * 2)
+    v_floor = max(0, preset["v"][0] - tolerance * 2)
 
-    detected = cv2.HoughLinesP(
-        edges,
-        rho=1,
-        theta=np.pi / 180,
-        threshold=threshold,
-        minLineLength=min_length,
-        maxLineGap=max_gap,
-    )
+    lower = np.array([max(0, preset["h"][0] - h_tol), s_floor, v_floor])
+    upper = np.array([min(179, preset["h"][1] + h_tol), 255, 255])
+    mask = cv2.inRange(hsv, lower, upper)
 
-    segments = []
-    preview = image.copy()
+    if "h2" in preset:
+        lower2 = np.array([max(0, preset["h2"][0] - h_tol), s_floor, v_floor])
+        upper2 = np.array([min(179, preset["h2"][1] + h_tol), 255, 255])
+        mask = cv2.bitwise_or(mask, cv2.inRange(hsv, lower2, upper2))
+    return mask
 
-    if detected is not None:
-        # OpenCV may return Hough lines in slightly different array shapes.
-        # Flatten to rows of four coordinates before iterating.
-        detected_segments = np.asarray(detected).reshape(-1, 4)
-        for x1, y1, x2, y2 in detected_segments:
-            x1, y1, x2, y2 = map(int, (x1, y1, x2, y2))
-            segments.append((x1, y1, x2, y2))
-            cv2.line(preview, (x1, y1), (x2, y2), (0, 0, 255), 2)
+def skeletonize(mask):
+    """Morphological skeleton; returns a one-pixel-wide representation of the mask."""
+    img = (mask > 0).astype(np.uint8) * 255
+    skel = np.zeros(img.shape, np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+    max_iterations = max(img.shape)  # safety bound
+    for _ in range(max_iterations):
+        if cv2.countNonZero(img) == 0:
+            break
+        eroded = cv2.erode(img, kernel)
+        opened = cv2.dilate(eroded, kernel)
+        opened = cv2.bitwise_and(opened, img)
+        residue = cv2.subtract(img, opened)
+        skel = cv2.bitwise_or(skel, residue)
+        img = eroded
+    return skel
 
-    return segments, preview
+def trace_color(image, color_name, tolerance, min_area, simplify, custom_rgb=None):
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    mask = make_color_mask(hsv, color_name, tolerance, custom_rgb)
 
+    # Remove isolated speckles and reconnect tiny breaks in the same colored stroke.
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
 
-def create_dxf(segments, mm_per_pixel: float, image_height: int):
-    """Create a DXF containing one LINE entity for each detected segment."""
+    thin = skeletonize(mask)
+    contours, _ = cv2.findContours(thin, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+
+    paths = []
+    for contour in contours:
+        if len(contour) < 2 or cv2.arcLength(contour, False) < min_area:
+            continue
+        approx = cv2.approxPolyDP(contour, simplify, False)
+        points = [(int(p[0][0]), int(p[0][1])) for p in approx]
+        # Remove consecutive duplicate points.
+        clean = []
+        for point in points:
+            if not clean or point != clean[-1]:
+                clean.append(point)
+        if len(clean) >= 2:
+            paths.append(clean)
+
+    return mask, thin, paths
+
+def create_dxf(all_paths, image_height, mm_per_pixel):
     doc = ezdxf.new("R2010")
     doc.units = ezdxf.units.MM
-    doc.layers.new(name="DETECTED_LINES", dxfattribs={"color": 1})
-    modelspace = doc.modelspace()
+    msp = doc.modelspace()
 
-    for x1, y1, x2, y2 in segments:
-        start = (
-            x1 * mm_per_pixel,
-            (image_height - y1) * mm_per_pixel,
-        )
-        end = (
-            x2 * mm_per_pixel,
-            (image_height - y2) * mm_per_pixel,
-        )
-        modelspace.add_line(
-            start,
-            end,
-            dxfattribs={"layer": "DETECTED_LINES"},
-        )
+    for color_name, paths, rgb, aci in all_paths:
+        layer_name = f"TRACE_{color_name.upper()}"
+        if layer_name not in doc.layers:
+            layer = doc.layers.new(name=layer_name, dxfattribs={"color": aci})
+            layer.dxf.true_color = (int(rgb[0]) << 16) | (int(rgb[1]) << 8) | int(rgb[2])
+
+        for path in paths:
+            cad_points = [
+                (x * mm_per_pixel, (image_height - y) * mm_per_pixel)
+                for x, y in path
+            ]
+            if len(cad_points) >= 2:
+                msp.add_lwpolyline(
+                    cad_points,
+                    dxfattribs={"layer": layer_name},
+                )
 
     output = io.StringIO()
     doc.write(output)
     return output.getvalue().encode("utf-8")
 
+uploaded_file = st.file_uploader("Upload PDF, JPG, JPEG or PNG", type=["pdf", "jpg", "jpeg", "png"])
 
-if uploaded_file is not None:
+if uploaded_file:
     file_bytes = uploaded_file.getvalue()
     is_pdf = uploaded_file.name.lower().endswith(".pdf")
     page_number = 0
@@ -111,109 +149,109 @@ if uploaded_file is not None:
             pdf_info = fitz.open(stream=file_bytes, filetype="pdf")
             page_count = len(pdf_info)
             st.info(f"PDF pages: {page_count}")
-            page_number = st.number_input(
-                "Select PDF page",
-                min_value=1,
-                max_value=page_count,
-                value=1,
-                step=1,
-            ) - 1
+            page_number = st.number_input("Select PDF page", 1, page_count, 1) - 1
         except Exception as exc:
-            st.error(f"Could not read this PDF: {exc}")
+            st.error(f"Could not read PDF: {exc}")
             st.stop()
 
-    st.subheader("Detection settings")
-    col1, col2, col3 = st.columns(3)
+    if is_pdf:
+        dpi = st.select_slider("PDF rendering quality (DPI)", [100, 150, 200, 300, 400], value=200)
 
-    with col1:
-        threshold = st.slider("Line sensitivity", 10, 200, 50)
-    with col2:
-        min_length = st.slider("Minimum line length (pixels)", 5, 500, 30)
-    with col3:
-        max_gap = st.slider("Maximum line gap (pixels)", 0, 100, 10)
-
-    dpi = st.select_slider(
-        "PDF rendering quality (DPI)",
-        options=[100, 150, 200, 300, 400],
-        value=200,
-        disabled=not is_pdf,
+    st.subheader("1. Select the line colors to trace")
+    selected_colors = st.multiselect(
+        "You can select more than one color",
+        options=list(PRESETS.keys()) + ["Custom"],
+        default=["Blue", "Yellow"],
     )
+
+    custom_rgb = (255, 0, 255)
+    if "Custom" in selected_colors:
+        # Convert the hex picker value safely to RGB.
+        hex_color = st.color_picker("Choose custom line color", "#FF00FF")
+        custom_rgb = tuple(int(hex_color[i:i+2], 16) for i in (1, 3, 5))
+
+    st.subheader("2. Adjust tracing accuracy")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        tolerance = st.slider("Color tolerance", 5, 60, 25, help="Increase if parts of the colored line are missed. Decrease if unwanted similar colors are selected.")
+    with c2:
+        min_area = st.slider("Ignore tiny marks (pixels)", 2, 100, 8)
+    with c3:
+        simplify = st.slider("Polyline simplification", 0.5, 5.0, 1.5, 0.5, help="Lower values follow the source line more closely but create more CAD vertices.")
 
     mm_per_pixel = st.number_input(
         "CAD scale (millimetres per pixel)",
-        min_value=0.0001,
-        max_value=1000.0,
-        value=1.0,
-        step=0.1,
-        format="%.4f",
-        help="This is a manual scale setting. Calibrate it using a known drawing dimension for real-world measurements.",
+        min_value=0.0001, max_value=1000.0, value=1.0, step=0.1, format="%.4f",
+        help="For real-world dimensions, calibrate this using a known measurement in the drawing."
     )
 
-    if st.button("🔍 Detect lines and generate CAD", type="primary"):
-        try:
-            with st.spinner("Processing drawing..."):
-                image = load_image(
-                    file_bytes,
-                    uploaded_file.name,
-                    page_number,
-                    dpi,
-                )
-                segments, preview = detect_lines(
-                    image,
-                    threshold,
-                    min_length,
-                    max_gap,
-                )
-                st.session_state["cad_segments"] = segments
-                st.session_state["cad_preview"] = preview
-                st.session_state["cad_original"] = image
-                st.session_state["cad_height"] = image.shape[0]
-                st.session_state["cad_scale"] = mm_per_pixel
-                st.session_state["cad_filename"] = uploaded_file.name
-        except Exception as exc:
-            st.error(f"Processing failed: {exc}")
+    if st.button("🎯 Trace selected colors and create CAD", type="primary"):
+        if not selected_colors:
+            st.warning("Please select at least one color.")
+        else:
+            try:
+                with st.spinner("Tracing selected color lines..."):
+                    image = load_image(file_bytes, uploaded_file.name, page_number, dpi)
+                    combined_preview = image.copy()
+                    all_paths = []
+                    stats = []
+                    for color_name in selected_colors:
+                        paths_rgb = PRESETS[color_name]["rgb"] if color_name in PRESETS else custom_rgb
+                        aci = PRESETS[color_name]["aci"] if color_name in PRESETS else 6
+                        mask, thin, paths = trace_color(
+                            image, color_name, tolerance, min_area, simplify,
+                            custom_rgb if color_name == "Custom" else None
+                        )
+                        # Draw the traced vector paths in their selected source color.
+                        bgr = (int(paths_rgb[2]), int(paths_rgb[1]), int(paths_rgb[0]))
+                        for path in paths:
+                            pts = np.array(path, dtype=np.int32).reshape((-1, 1, 2))
+                            cv2.polylines(combined_preview, [pts], False, bgr, 2, cv2.LINE_AA)
+                        all_paths.append((color_name, paths, paths_rgb, aci))
+                        stats.append((color_name, int(cv2.countNonZero(mask)), len(paths)))
 
-    if "cad_segments" in st.session_state:
-        segments = st.session_state["cad_segments"]
-        preview = st.session_state["cad_preview"]
-        original = st.session_state["cad_original"]
+                    st.session_state["color_cad_image"] = image
+                    st.session_state["color_cad_preview"] = combined_preview
+                    st.session_state["color_cad_paths"] = all_paths
+                    st.session_state["color_cad_height"] = image.shape[0]
+                    st.session_state["color_cad_scale"] = mm_per_pixel
+                    st.session_state["color_cad_stats"] = stats
+            except Exception as exc:
+                st.error(f"Processing failed: {exc}")
 
-        st.success(f"Detected {len(segments)} straight-line segments.")
+    if "color_cad_paths" in st.session_state:
+        all_paths = st.session_state["color_cad_paths"]
+        total_paths = sum(len(item[1]) for item in all_paths)
+        st.success(f"Traced {total_paths} vector paths across {len(all_paths)} selected color layer(s).")
+
+        for color_name, pixel_count, path_count in st.session_state["color_cad_stats"]:
+            st.write(f"**{color_name}:** {path_count} traced paths")
 
         left, right = st.columns(2)
         with left:
-            st.image(
-                cv2.cvtColor(original, cv2.COLOR_BGR2RGB),
-                caption="Original drawing",
-                use_container_width=True,
-            )
+            st.image(cv2.cvtColor(st.session_state["color_cad_image"], cv2.COLOR_BGR2RGB),
+                     caption="Original drawing", use_container_width=True)
         with right:
-            st.image(
-                cv2.cvtColor(preview, cv2.COLOR_BGR2RGB),
-                caption="Detected lines (red overlay)",
-                use_container_width=True,
-            )
+            st.image(cv2.cvtColor(st.session_state["color_cad_preview"], cv2.COLOR_BGR2RGB),
+                     caption="Selected colors traced (colored overlay)", use_container_width=True)
 
-        if segments:
-            dxf_bytes = create_dxf(
-                segments,
-                st.session_state["cad_scale"],
-                st.session_state["cad_height"],
+        if total_paths:
+            dxf_data = create_dxf(
+                all_paths,
+                st.session_state["color_cad_height"],
+                st.session_state["color_cad_scale"],
             )
             st.download_button(
-                "⬇️ Download CAD file (DXF)",
-                data=dxf_bytes,
-                file_name="converted_drawing.dxf",
+                "⬇️ Download colored CAD file (DXF)",
+                data=dxf_data,
+                file_name="color_traced_drawing.dxf",
                 mime="application/dxf",
             )
             st.caption(
-                "Note: This first version detects straight line segments only. "
-                "It does not yet reliably recognize text, dimensions, circles, "
-                "arcs, or complete polylines. Check the DXF in AutoCAD and set "
-                "the scale using a known measurement."
+                "Each selected color is saved on its own CAD layer (for example, "
+                "TRACE_BLUE and TRACE_YELLOW). The DXF contains traced polylines. "
+                "Please check the result and calibrate scale in AutoCAD before using "
+                "it for measurement or official survey work."
             )
         else:
-            st.warning(
-                "No lines detected. Try lowering the minimum line length or "
-                "line sensitivity, or increase the maximum line gap."
-            )
+            st.warning("No paths found in the selected colors. Increase color tolerance or check the selected colors.")
