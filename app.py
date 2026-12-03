@@ -62,8 +62,11 @@ def detect_lines(image, threshold: int, min_length: int, max_gap: int):
     preview = image.copy()
 
     if detected is not None:
-        for item in detected:
-            x1, y1, x2, y2 = map(int, item[0])
+        # OpenCV may return Hough lines in slightly different array shapes.
+        # Flatten to rows of four coordinates before iterating.
+        detected_segments = np.asarray(detected).reshape(-1, 4)
+        for x1, y1, x2, y2 in detected_segments:
+            x1, y1, x2, y2 = map(int, (x1, y1, x2, y2))
             segments.append((x1, y1, x2, y2))
             cv2.line(preview, (x1, y1), (x2, y2), (0, 0, 255), 2)
 
