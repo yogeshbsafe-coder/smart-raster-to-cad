@@ -9,9 +9,9 @@ import streamlit as st
 from PIL import Image
 
 st.set_page_config(page_title="Exact Color Line to CAD", page_icon="📐", layout="wide")
-st.title("📐 Exact Color Line to CAD")
+st.title("📐 Yellow Line to Black CAD / KML Converter")
 st.write(
-    "Trace only the selected colored strokes from your drawing. "
+    "Trace only yellow boundary strokes and export bold black CAD lines plus KML. "
     "The background and unrelated image edges are ignored."
 )
 
@@ -196,29 +196,71 @@ def trace_color(image, color_name, tolerance, min_component_pixels,
     return mask, skeleton, paths
 
 def create_dxf(all_paths, image_height, mm_per_pixel):
+    """Create monochrome DXF: all traced paths are bold black polylines."""
     doc = ezdxf.new("R2010")
     doc.units = ezdxf.units.MM
+    if "YELLOW_TRACE_BLACK" not in doc.layers:
+        doc.layers.new(
+            name="YELLOW_TRACE_BLACK",
+            dxfattribs={"color": 7, "lineweight": 70},
+        )
     msp = doc.modelspace()
 
-    for color_name, paths, rgb, aci in all_paths:
-        layer_name = "TRACE_" + "".join(
-            c if c.isalnum() else "_" for c in color_name.upper()
-        )
-        if layer_name not in doc.layers:
-            layer = doc.layers.new(name=layer_name, dxfattribs={"color": aci})
-            layer.dxf.true_color = (int(rgb[0]) << 16) | (int(rgb[1]) << 8) | int(rgb[2])
-
+    for _color_name, paths, _rgb, _aci in all_paths:
         for path in paths:
             points = [
                 (x * mm_per_pixel, (image_height - y) * mm_per_pixel)
                 for x, y in path
             ]
             if len(points) >= 2:
-                msp.add_lwpolyline(points, dxfattribs={"layer": layer_name})
+                entity = msp.add_lwpolyline(
+                    points,
+                    dxfattribs={
+                        "layer": "YELLOW_TRACE_BLACK",
+                        "color": 256,
+                        "lineweight": 70,
+                    },
+                )
+                entity.dxf.const_width = 0.7
 
     out = io.StringIO()
     doc.write(out)
     return out.getvalue().encode("utf-8")
+
+
+def create_kml(all_paths, image_width, image_height,
+               north_lat, west_lon, south_lat, east_lon):
+    """Create KML by linearly mapping image pixels to supplied map bounds."""
+    from xml.sax.saxutils import escape
+
+    placemarks = []
+    for color_name, paths, _rgb, _aci in all_paths:
+        for index, path in enumerate(paths, start=1):
+            coordinates = []
+            for x, y in path:
+                lon = west_lon + (x / max(1, image_width - 1)) * (east_lon - west_lon)
+                lat = north_lat - (y / max(1, image_height - 1)) * (north_lat - south_lat)
+                coordinates.append(f"{lon:.8f},{lat:.8f},0")
+            if len(coordinates) >= 2:
+                coords_text = " ".join(coordinates)
+                placemarks.append(
+                    "<Placemark>"
+                    f"<name>{escape(color_name)} path {index}</name>"
+                    "<Style><LineStyle><color>ff000000</color><width>4</width>"
+                    "</LineStyle></Style>"
+                    "<LineString><tessellate>1</tessellate>"
+                    f"<coordinates>{coords_text}</coordinates>"
+                    "</LineString></Placemark>"
+                )
+
+    kml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>'
+        "<name>Yellow boundary traces</name>"
+        + "".join(placemarks)
+        + "</Document></kml>"
+    )
+    return kml.encode("utf-8")
 
 uploaded = st.file_uploader("Upload original PDF / JPG / PNG drawing", type=["pdf", "jpg", "jpeg", "png"])
 
@@ -239,7 +281,7 @@ if uploaded:
     chosen = st.multiselect(
         "Line colors (multiple selection allowed)",
         list(PRESETS.keys()) + ["Custom"],
-        default=["Blue boundary", "Yellow parcel lines"],
+        default=["Yellow parcel lines"],
     )
 
     custom_rgb = (255, 0, 255)
@@ -305,37 +347,129 @@ if uploaded:
         results = st.session_state["trace_results"]
         count = sum(len(r[1]) for r in results)
         st.success(f"Created {count} traced line paths.")
+
+        # Show the extracted result as bold black linework on a clean white canvas.
+        source_img = st.session_state["trace_source"]
+        height, width = source_img.shape[:2]
+        black_preview = np.full((height, width, 3), 255, dtype=np.uint8)
+        for _name, paths, _rgb, _aci in results:
+            for path in paths:
+                pts = np.asarray(path, dtype=np.int32).reshape((-1, 1, 2))
+                cv2.polylines(
+                    black_preview, [pts], False, (0, 0, 0),
+                    thickness=4, lineType=cv2.LINE_AA
+                )
+
         col1, col2 = st.columns(2)
         with col1:
-            st.image(cv2.cvtColor(st.session_state["trace_source"], cv2.COLOR_BGR2RGB),
-                     caption="Original drawing", use_container_width=True)
+            st.image(
+                cv2.cvtColor(source_img, cv2.COLOR_BGR2RGB),
+                caption="Original drawing",
+                use_container_width=True,
+            )
         with col2:
-            st.image(cv2.cvtColor(st.session_state["trace_preview"], cv2.COLOR_BGR2RGB),
-                     caption="Only selected color lines traced", use_container_width=True)
+            st.image(
+                cv2.cvtColor(black_preview, cv2.COLOR_BGR2RGB),
+                caption="Extracted lines only – bold black output",
+                use_container_width=True,
+            )
 
-        st.subheader("Color mask check")
-        st.caption("White pixels show exactly which source pixels are selected before CAD tracing. If unwanted areas are white, reduce color tolerance.")
+        st.subheader("Tracing check")
+        st.caption(
+            "White pixels in the mask are the source pixels selected for tracing. "
+            "If unrelated pixels are selected, reduce color tolerance."
+        )
         for name, mask, skeleton in st.session_state["trace_masks"]:
-            with st.expander(f"{name} – mask and centerline preview"):
+            with st.expander(f"{name} – selected mask and centerline"):
                 x, y = st.columns(2)
                 with x:
                     st.image(mask, caption="Selected color mask", clamp=True, use_container_width=True)
                 with y:
-                    st.image(skeleton, caption="One-pixel centerline", clamp=True, use_container_width=True)
+                    st.image(skeleton, caption="Detected centerline", clamp=True, use_container_width=True)
 
         if count:
-            dxf = create_dxf(results, st.session_state["trace_height"], st.session_state["trace_scale"])
+            dxf_data = create_dxf(
+                results,
+                st.session_state["trace_height"],
+                st.session_state["trace_scale"],
+            )
             st.download_button(
-                "⬇️ Download traced CAD (DXF)",
-                data=dxf,
-                file_name="exact_color_traced.dxf",
+                "⬇️ Download CAD file (DXF – bold black lines)",
+                data=dxf_data,
+                file_name="yellow_lines_bold_black.dxf",
                 mime="application/dxf",
             )
+            st.caption(
+                "DWG note: DXF is an AutoCAD-compatible exchange file. Open it in AutoCAD "
+                "and use Save As → DWG to create a native DWG file. This hosted app does "
+                "not include a licensed DWG conversion engine."
+            )
+
+            st.subheader("KML geographic location")
+            st.write(
+                "KML needs the map's geographic extent. Enter the coordinates of the "
+                "top-left and bottom-right corners of the uploaded map."
+            )
+            use_geo = st.checkbox(
+                "I know the actual geographic coordinates of this map",
+                value=False,
+            )
+            if use_geo:
+                left, right = st.columns(2)
+                with left:
+                    north_lat = st.number_input(
+                        "Top edge latitude (North)",
+                        min_value=-90.0, max_value=90.0, value=23.000000, format="%.8f"
+                    )
+                    west_lon = st.number_input(
+                        "Left edge longitude (West)",
+                        min_value=-180.0, max_value=180.0, value=72.000000, format="%.8f"
+                    )
+                with right:
+                    south_lat = st.number_input(
+                        "Bottom edge latitude (South)",
+                        min_value=-90.0, max_value=90.0, value=22.990000, format="%.8f"
+                    )
+                    east_lon = st.number_input(
+                        "Right edge longitude (East)",
+                        min_value=-180.0, max_value=180.0, value=72.010000, format="%.8f"
+                    )
+
+                coords_valid = north_lat > south_lat and east_lon > west_lon
+                if coords_valid:
+                    kml_data = create_kml(
+                        results, width, height,
+                        north_lat, west_lon, south_lat, east_lon
+                    )
+                    st.download_button(
+                        "🌍 Download Google Earth file (KML)",
+                        data=kml_data,
+                        file_name="yellow_lines_bold_black.kml",
+                        mime="application/vnd.google-earth.kml+xml",
+                    )
+                else:
+                    st.warning(
+                        "Coordinate range is invalid. North latitude must be greater than "
+                        "South latitude, and East longitude must be greater than West longitude."
+                    )
+            else:
+                st.warning(
+                    "KML download is disabled until you enter the real map coordinates. "
+                    "Do not use example coordinates: they would place the drawing in the wrong location."
+                )
+            st.info(
+                "Important: the KML coordinates are only accurate if you enter the actual "
+                "geographic coordinates of the map's four edges. The app currently uses "
+                "a simple rectangular image-to-coordinate mapping; it is not a substitute "
+                "for georeferencing a rotated, skewed, or distorted map."
+            )
         else:
-            st.warning("No usable line paths found. Increase tolerance slightly or lower minimum path length.")
+            st.warning(
+                "No usable line paths found. Reduce the minimum path length or adjust "
+                "color tolerance, then trace again."
+            )
 
         st.info(
-            "Important: upload the original colored map, not a screenshot of the black AutoCAD result. "
-            "This method follows selected-color pixels only; it does not use general edge detection. "
-            "Check the mask preview before downloading and calibrate the CAD scale using a known distance."
+            "This tool traces selected color pixels only. For your requested output, "
+            "select Yellow parcel lines only. Blue and all other colors will be ignored."
         )
